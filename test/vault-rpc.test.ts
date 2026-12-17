@@ -87,7 +87,14 @@ class FakeVault {
 	}
 }
 
-function makeAgent(files: Record<string, string> = {}) {
+interface AgentOptions {
+	// The plugin's settings, as SpanreedSettings holds them.
+	settings?: Record<string, any>;
+	// The Dataview API, when the vault has Dataview.
+	dataview?: unknown;
+}
+
+function makeAgent(files: Record<string, string> = {}, options: AgentOptions = {}) {
 	const vault = new FakeVault();
 	for (const [path, content] of Object.entries(files)) {
 		vault.texts.set(path, content);
@@ -107,8 +114,9 @@ function makeAgent(files: Record<string, string> = {}) {
 				vault.frontmatter.set(file.path, fm);
 			},
 		},
+		plugins: {plugins: options.dataview === undefined ? {} : {dataview: {api: options.dataview}}},
 	};
-	const agent = new VaultRpcAgent({app} as never);
+	const agent = new VaultRpcAgent({app, settings: options.settings} as never);
 	return {agent, vault, app, executeCommandById, openLinkText, getLeaf};
 }
 
@@ -341,6 +349,7 @@ describe('method registry', () => {
 		expect(agent.getSupportedMethods()).toEqual(Object.keys(agent.getMethodHandlers()));
 		expect(agent.getSupportedMethods()).toContain('generate-daily-note');
 		expect(agent.getSupportedMethods()).toContain('get-daily-note');
+		expect(agent.getSupportedMethods()).toContain('run-script');
 	});
 });
 
@@ -667,5 +676,219 @@ describe('list-dir / move-file / delete-file', () => {
 		const {agent} = makeAgent();
 		expect(await agent.handleCommandDeleteFile({filepath: 'nope.md'}))
 			.toEqual({success: false, result: 'file not found'});
+	});
+});
+
+describe('run-script', () => {
+	const scripts = {settings: {scriptFolder: 'Scripts/Spanreed'}};
+
+	it('runs a script from the script folder and gives back what it returned', async () => {
+		const {agent} = makeAgent({
+			'Scripts/Spanreed/add.js': 'return {sum: input.a + input.b};',
+		}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/add.js', input: {a: 2, b: 3}}))
+			.toEqual({success: true, result: {sum: 5}});
+	});
+
+	it('gives the script null as its input when none is sent', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/echo.js': 'return input;'}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/echo.js'}))
+			.toEqual({success: true, result: null});
+	});
+
+	it('waits for what an async script returns', async () => {
+		const {agent} = makeAgent({
+			'Scripts/Spanreed/later.js': 'await new Promise((r) => setTimeout(r, 5)); return "done";',
+		}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/later.js'}))
+			.toEqual({success: true, result: 'done'});
+	});
+
+	it('gives back null when the script returns nothing', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/quiet.js': 'const x = 1;'}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/quiet.js'}))
+			.toEqual({success: true, result: null});
+	});
+
+	it('hands the script the Dataview API', async () => {
+		const dataview = {page: (path: string) => ({path, creatine: true})};
+		const {agent} = makeAgent({
+			'Scripts/Spanreed/dv.js': 'return dv.page("Daily/2026-12-17.md").creatine;',
+		}, {...scripts, dataview});
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/dv.js'}))
+			.toEqual({success: true, result: true});
+	});
+
+	it('hands the script null for dv when Dataview is not there', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/dv.js': 'return dv === null;'}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/dv.js'}))
+			.toEqual({success: true, result: true});
+	});
+
+	it('runs nothing when no script folder is set', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/a.js': 'return 1;'});
+		const res = await agent.handleCommandRunScript({path: 'Scripts/Spanreed/a.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/No script folder is set/);
+	});
+
+	it('runs nothing when the folder setting is only spaces', async () => {
+		const {agent} = makeAgent({'a.js': 'return 1;'}, {settings: {scriptFolder: '   '}});
+		const res = await agent.handleCommandRunScript({path: 'a.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/No script folder is set/);
+	});
+
+	it('refuses an empty path', async () => {
+		const {agent} = makeAgent({}, scripts);
+		expect(await agent.handleCommandRunScript({path: '  '}))
+			.toEqual({success: false, result: 'No script was named.'});
+	});
+
+	it('refuses a script outside the script folder', async () => {
+		const {agent} = makeAgent({'Notes/evil.js': 'return 1;'}, scripts);
+		const res = await agent.handleCommandRunScript({path: 'Notes/evil.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/not in the script folder/);
+	});
+
+	it('refuses a folder that only starts with the script folder\'s name', async () => {
+		const {agent} = makeAgent({'Scripts/SpanreedOther/a.js': 'return 1;'}, scripts);
+		const res = await agent.handleCommandRunScript({path: 'Scripts/SpanreedOther/a.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/not in the script folder/);
+	});
+
+	it('refuses a path that climbs out of the script folder', async () => {
+		const {agent} = makeAgent({'evil.js': 'return 1;'}, scripts);
+		const res = await agent.handleCommandRunScript({path: 'Scripts/Spanreed/../../evil.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/not in the script folder/);
+	});
+
+	it('refuses a file that is not a .js script', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/notes.md': 'return 1;'}, scripts);
+		const res = await agent.handleCommandRunScript({path: 'Scripts/Spanreed/notes.md'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/does not end in \.js/);
+	});
+
+	it('says when the script is not there', async () => {
+		const {agent} = makeAgent({}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/nope.js'}))
+			.toEqual({success: false, result: 'There is no script at Scripts/Spanreed/nope.js.'});
+	});
+
+	it('passes on what a script threw', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/boom.js': 'throw new Error("no daily note");'}, scripts);
+		expect(await agent.handleCommandRunScript({path: 'Scripts/Spanreed/boom.js'}))
+			.toEqual({success: false, result: 'The script Scripts/Spanreed/boom.js failed: no daily note'});
+	});
+
+	it('says when a script cannot be read', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/bad.js': 'return {;'}, scripts);
+		const res = await agent.handleCommandRunScript({path: 'Scripts/Spanreed/bad.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/could not be read/);
+	});
+
+	it('gives up on a script that runs too long', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/slow.js': 'await new Promise(() => {});'}, scripts);
+		agent.scriptTimeoutMs = 20;
+		const res = await agent.handleCommandRunScript({path: 'Scripts/Spanreed/slow.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/did not finish in/);
+	});
+
+	it('refuses a result that is not JSON', async () => {
+		const {agent} = makeAgent({'Scripts/Spanreed/big.js': 'return 10n;'}, scripts);
+		const res = await agent.handleCommandRunScript({path: 'Scripts/Spanreed/big.js'});
+		expect(res.success).toBe(false);
+		expect(res.result).toMatch(/not JSON/);
+	});
+});
+
+describe('the script folder and the settings folder are locked', () => {
+	const scripts = {settings: {scriptFolder: 'Scripts/Spanreed'}};
+	const locked = ['Scripts/Spanreed/chips.js', 'scripts/spanreed/chips.js', '.obsidian/plugins/spanreed/data.json'];
+
+	it.each(locked)('will not write %s', async (path) => {
+		const {agent, vault} = makeAgent({[path]: 'old'}, scripts);
+		const res = await agent.handleCommandWriteFile({filepath: path, format: 'text', content: 'new', overwrite: true});
+		expect(res.success).toBe(false);
+		expect(vault.texts.get(path)).toBe('old');
+	});
+
+	it.each(locked)('will not append to %s', async (path) => {
+		const {agent, vault} = makeAgent({[path]: 'old'}, scripts);
+		const res = await agent.handleCommandAppendToNote({filepath: path, content: 'new'});
+		expect(res.success).toBe(false);
+		expect(vault.texts.get(path)).toBe('old');
+	});
+
+	it.each(locked)('will not delete %s', async (path) => {
+		const {agent, vault} = makeAgent({[path]: 'old'}, scripts);
+		const res = await agent.handleCommandDeleteFile({filepath: path});
+		expect(res.success).toBe(false);
+		expect(vault.texts.get(path)).toBe('old');
+	});
+
+	it.each(locked)('will not move %s away', async (path) => {
+		const {agent, vault} = makeAgent({[path]: 'old'}, scripts);
+		const res = await agent.handleCommandMoveFile({from: path, to: 'elsewhere.js'});
+		expect(res.success).toBe(false);
+		expect(vault.texts.get(path)).toBe('old');
+	});
+
+	it.each(locked)('will not move a file to %s', async (path) => {
+		const {agent, vault} = makeAgent({'a.js': 'new'}, scripts);
+		const res = await agent.handleCommandMoveFile({from: 'a.js', to: path});
+		expect(res.success).toBe(false);
+		expect(vault.texts.has(path)).toBe(false);
+		expect(vault.texts.get('a.js')).toBe('new');
+	});
+
+	it.each(locked)('will not change a property of %s', async (path) => {
+		const {agent, vault} = makeAgent({[path]: 'old'}, scripts);
+		const res = await agent.handleCommandModifyProperty({
+			filepath: path, property: 'x', operation: 'setSingleValue', value: 1,
+		});
+		expect(res.success).toBe(false);
+		expect(vault.frontmatter.has(path)).toBe(false);
+	});
+
+	it('still reads a property in the script folder', async () => {
+		const {agent, vault} = makeAgent({'Scripts/Spanreed/a.md': ''}, scripts);
+		vault.frontmatter.set('Scripts/Spanreed/a.md', {x: 1});
+		expect(await agent.handleCommandModifyProperty({
+			filepath: 'Scripts/Spanreed/a.md', property: 'x', operation: 'getProperty', value: null,
+		})).toEqual({success: true, result: 1});
+	});
+
+	it('will not write a path that climbs with ".."', async () => {
+		const {agent, vault} = makeAgent({}, scripts);
+		const res = await agent.handleCommandWriteFile({
+			filepath: 'Notes/../Scripts/Spanreed/x.js', format: 'text', content: 'x', overwrite: true,
+		});
+		expect(res.success).toBe(false);
+		expect(vault.texts.size).toBe(0);
+	});
+
+	it('still writes everywhere else', async () => {
+		const {agent, vault} = makeAgent({}, scripts);
+		const res = await agent.handleCommandWriteFile({filepath: 'Scripts/other.md', format: 'text', content: 'x', overwrite: true});
+		expect(res.success).toBe(true);
+		expect(vault.texts.get('Scripts/other.md')).toBe('x');
+	});
+
+	it('locks only the settings folder when no script folder is set', async () => {
+		const {agent, vault} = makeAgent();
+		expect((await agent.handleCommandWriteFile({
+			filepath: 'Scripts/Spanreed/a.js', format: 'text', content: 'x', overwrite: true,
+		})).success).toBe(true);
+		expect((await agent.handleCommandWriteFile({
+			filepath: '.obsidian/app.json', format: 'text', content: 'x', overwrite: true,
+		})).success).toBe(false);
+		expect(vault.texts.has('.obsidian/app.json')).toBe(false);
 	});
 });
