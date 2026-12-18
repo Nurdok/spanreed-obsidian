@@ -71,12 +71,40 @@ interface AppendToNoteParams {
 	heading?: string | null;
 }
 
+interface RunScriptParams {
+	// A .js file in the script folder that the settings name.
+	path: string;
+	// Any JSON value. The script gets it as `input`.
+	input?: any;
+}
+
 interface SpanreedRpcResponse {
 	success: boolean;
 	result: any;
 }
 
 interface QueryDataviewResult {
+}
+
+// Whether a vault path is the folder, or in it (at any depth). Case is
+// ignored, as on the file systems of macOS and Windows: a script that runs is
+// then always in a folder that Spanreed cannot change.
+export function isInFolder(path: string, folder: string): boolean {
+	const f = normalizePath(folder).toLowerCase();
+	if (folder.trim() === "" || f === "/") {
+		return false;
+	}
+	const p = normalizePath(path).toLowerCase();
+	return p === f || p.startsWith(f + "/");
+}
+
+// Whether a path climbs out of a folder with "..".
+function climbs(path: string): boolean {
+	return path.split(/[\\/]/).includes("..");
+}
+
+function failure(message: string): SpanreedRpcResponse {
+	return {"success": false, "result": message};
 }
 
 // The vault-RPC agent: serves spanreed's vault RPCs over the legacy
@@ -90,8 +118,39 @@ export class VaultRpcAgent {
 		this.plugin = plugin;
 	}
 
+	// How long a script may run before run-script gives up on it.
+	scriptTimeoutMs = 20_000;
+
 	get app(): App {
 		return this.plugin.app;
+	}
+
+	// The folder whose scripts run-script runs, or "" if the settings name none.
+	scriptFolder(): string {
+		const folder = (this.plugin.settings?.scriptFolder ?? "").trim();
+		return folder === "" ? "" : normalizePath(folder);
+	}
+
+	// Why Spanreed may not change the file at a path, or null if it may.
+	// Spanreed cannot change the script folder, so a workflow cannot change
+	// what run-script runs; nor the vault's settings, where the script folder
+	// itself is set.
+	whyProtected(path: string): string | null {
+		if (typeof path !== "string") {
+			return null;
+		}
+		if (climbs(path)) {
+			return `${path} climbs out of its folder with "..", which Spanreed may not do`;
+		}
+		const configDir = (this.app.vault as any).configDir ?? ".obsidian";
+		if (isInFolder(path, configDir)) {
+			return `${path} is in the vault's settings folder, which Spanreed cannot change`;
+		}
+		const folder = this.scriptFolder();
+		if (folder !== "" && isInFolder(path, folder)) {
+			return `${path} is in the script folder, which Spanreed cannot change`;
+		}
+		return null;
 	}
 
 	getFile(filepath: string): TFile | undefined {
@@ -186,6 +245,12 @@ export class VaultRpcAgent {
 
 	async handleCommandModifyProperty(params: ModifyPropertyParams): Promise<SpanreedRpcResponse> {
 		let filepath: string = params.filepath;
+		if (params.operation !== "getProperty") {
+			const why = this.whyProtected(filepath);
+			if (why !== null) {
+				return failure(why);
+			}
+		}
 		let tfile: TFile | undefined = this.getFile(filepath)
 		if (tfile === undefined) {
 			return {"success": false, "result": "file not found"};
@@ -271,6 +336,66 @@ export class VaultRpcAgent {
 			});
 	}
 
+	// Run a script from the script folder, and answer with what it returned.
+	// The script is the body of `async (dv, input) => { ... }`, where `dv` is
+	// the Dataview API (null without Dataview). What it returns has to be
+	// JSON. Only the vault's owner changes the scripts: see whyProtected.
+	async handleCommandRunScript({path, input}: RunScriptParams): Promise<SpanreedRpcResponse> {
+		const folder = this.scriptFolder();
+		if (folder === "") {
+			return failure("No script folder is set in the Spanreed plugin's settings, so no script can run.");
+		}
+		if (typeof path !== "string" || path.trim() === "") {
+			return failure("No script was named.");
+		}
+		if (climbs(path) || !isInFolder(path, folder)) {
+			return failure(`${path} is not in the script folder (${folder}).`);
+		}
+		if (!path.toLowerCase().endsWith(".js")) {
+			return failure(`${path} is not a script: its name does not end in .js.`);
+		}
+		const file: TFile | undefined = this.getFile(normalizePath(path));
+		if (file === undefined) {
+			return failure(`There is no script at ${path}.`);
+		}
+		const source = await this.app.vault.read(file);
+		const dv = (this.app as any).plugins?.plugins?.dataview?.api ?? null;
+
+		let run: (dv: any, input: any) => Promise<any>;
+		try {
+			run = new Function("dv", "input",
+				`return (async () => {\n${source}\n})()\n//# sourceURL=${file.path}`) as any;
+		} catch (e) {
+			return failure(`The script ${path} could not be read: ${(e as Error)?.message ?? e}`);
+		}
+
+		const timedOut = Symbol("timed out");
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<typeof timedOut>((resolve) => {
+			timer = setTimeout(() => resolve(timedOut), this.scriptTimeoutMs);
+		});
+		let value: any;
+		try {
+			value = await Promise.race([run(dv, input ?? null), deadline]);
+		} catch (e) {
+			return failure(`The script ${path} failed: ${(e as Error)?.message ?? e}`);
+		} finally {
+			clearTimeout(timer);
+		}
+		if (value === timedOut) {
+			return failure(`The script ${path} did not finish in ${this.scriptTimeoutMs / 1000} seconds.`);
+		}
+
+		let result: any;
+		try {
+			const text = JSON.stringify(value === undefined ? null : value);
+			result = text === undefined ? null : JSON.parse(text);
+		} catch (e) {
+			return failure(`The script ${path} returned something that is not JSON: ${(e as Error)?.message ?? e}`);
+		}
+		return {"success": true, "result": result};
+	}
+
 	async handleCommandReadFile({filepath, format}: ReadFileParams): Promise<SpanreedRpcResponse> {
 		let tfileToRead: TFile | undefined = this.getFile(filepath)
 		if (tfileToRead === undefined) {
@@ -307,6 +432,10 @@ export class VaultRpcAgent {
 	}
 
 	async handleCommandWriteFile({filepath, format, content, overwrite}: WriteFileParams): Promise<SpanreedRpcResponse> {
+		const why = this.whyProtected(filepath);
+		if (why !== null) {
+			return failure(why);
+		}
 		const existing: TFile | undefined = this.getFile(filepath)
 		if (existing !== undefined && !overwrite) {
 			return {"success": false, "result": "Destination file already exists"};
@@ -341,6 +470,10 @@ export class VaultRpcAgent {
 	}
 
 	async handleCommandMoveFile({from, to}: MoveFileParams): Promise<SpanreedRpcResponse> {
+		const why = this.whyProtected(from) ?? this.whyProtected(to);
+		if (why !== null) {
+			return failure(why);
+		}
 		const fromfile: TFile | undefined = this.getFile(from)
 		if (fromfile === undefined) {
 			return {"success": false, "result": `File ${from} doesn't exist`}
@@ -350,6 +483,10 @@ export class VaultRpcAgent {
 	}
 
 	async handleCommandDeleteFile({filepath}: DeleteFileParams): Promise<SpanreedRpcResponse> {
+		const why = this.whyProtected(filepath);
+		if (why !== null) {
+			return failure(why);
+		}
 		const tfile: TFile | undefined = this.getFile(filepath)
 		if (tfile === undefined) {
 			return {"success": false, "result": "file not found"}
@@ -417,6 +554,10 @@ export class VaultRpcAgent {
 	}
 
 	async handleCommandAppendToNote({filepath, content, heading}: AppendToNoteParams): Promise<SpanreedRpcResponse> {
+		const why = this.whyProtected(filepath);
+		if (why !== null) {
+			return failure(why);
+		}
 		const tfile: TFile | undefined = this.getFile(filepath);
 		const existing: string = tfile === undefined ? "" : await this.app.vault.read(tfile);
 
@@ -452,6 +593,7 @@ export class VaultRpcAgent {
 			"move-file": (params) => this.handleCommandMoveFile(params),
 			"delete-file": (params) => this.handleCommandDeleteFile(params),
 			"append-to-note": (params) => this.handleCommandAppendToNote(params),
+			"run-script": (params) => this.handleCommandRunScript(params),
 		};
 	}
 

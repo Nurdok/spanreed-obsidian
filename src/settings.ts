@@ -19,6 +19,9 @@ export interface ConnectionSettings {
 export interface SpanreedSettings {
 	connectionSettings: Record<Environment, ConnectionSettings>
 	activeEnvironment: Environment
+	// The folder whose scripts Spanreed may run with "run-script". Empty: none
+	// runs. Spanreed cannot write, move or delete files in it.
+	scriptFolder: string
 }
 
 export const DEFAULT_CONNECTION_SETTINGS: ConnectionSettings = {
@@ -33,6 +36,7 @@ export const DEFAULT_SETTINGS: SpanreedSettings = {
 		staging: DEFAULT_CONNECTION_SETTINGS,
 	},
 	activeEnvironment: 'production',
+	scriptFolder: '',
 }
 
 // A shallow Object.assign would let a loaded data.json (written before a
@@ -47,6 +51,8 @@ export function mergeSettings(loaded: any): SpanreedSettings {
 				loaded?.connectionSettings?.staging),
 		},
 		activeEnvironment: loaded?.activeEnvironment ?? DEFAULT_SETTINGS.activeEnvironment,
+		scriptFolder: typeof loaded?.scriptFolder === 'string'
+			? loaded.scriptFolder : DEFAULT_SETTINGS.scriptFolder,
 	};
 }
 
@@ -81,6 +87,21 @@ export class SpanreedSettingsTab extends PluginSettingTab {
 					// environment's Redis and instance id; restart it against
 					// the new one.
 					await this.plugin.restartSurfaceForSettingsChange();
+				}));
+
+		containerEl.createEl('h3', {text: 'Scripts'});
+
+		new Setting(containerEl)
+			.setName('Script folder')
+			.setDesc('The folder whose scripts Spanreed\'s "Run vault script" step'
+				+ ' may run, such as Scripts/Spanreed. Spanreed cannot write, move'
+				+ ' or delete files in it. Empty: no script runs.')
+			.addText(text => text
+				.setPlaceholder('Scripts/Spanreed')
+				.setValue(this.plugin.settings.scriptFolder)
+				.onChange(async (value) => {
+					this.plugin.settings.scriptFolder = value.trim();
+					await this.plugin.saveSettings();
 				}));
 
 		containerEl.createEl('h3', {text: 'Connection Settings'});
